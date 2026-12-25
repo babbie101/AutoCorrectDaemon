@@ -16,26 +16,28 @@ The CLI runs its benchmark and guard checks on startup, then accepts words or ph
 
 ## Current benchmark
 
-Release build with MinGW-w64 GCC 16.1.0 on Windows; three runs on the same machine, whose hardware details were not recorded:
+Release build with MinGW-w64 GCC 16.1.0 on Windows; three runs on the same machine (hardware details not recorded):
 
 | Measure | Result |
 | --- | --- |
 | Loaded vocabulary / bigrams | 82,834 words / 242,342 bigrams |
 | Single-word typo accuracy | 304 / 376 (80.9%) |
-| Startup and index build | 1.07–1.14 s |
-| Average lookup | 170.5–176.0 μs per word |
+| Startup and index build | 0.91–1.02 s |
+| Average lookup | 156.2–160.1 μs per word |
 | Context and guard checks | 14 / 18 pass |
 
 The benchmark numbers are local measurements, not performance guarantees. The four current guard misses include `thne`, `gogin`, `odng`, and `raelty`; the context-specific `coming form` case passes when supplied with context.
 
 ## Roadmap
 
-- **Completed:** Project setup, C++20 build script, spelling engine and CLI, Windows tray shell, global keyboard hook, live autocorrection, pause/resume controls, and status display.
-- **In progress:** Improve correction accuracy and harden behavior for real-world typing.
-- **Planned:** Personal correction learning and undo handling, more edge-case testing and optimization, and optional launch at Windows sign-in.
+- **Implemented:** C++20 spelling engine and benchmark CLI; Windows tray daemon and global keyboard hook; live correction, pause/resume hotkey, status, profile reload; local profile persistence with deferred word learning, personal bigram/trigram boosts, and Backspace undo/suppression.
+- **Current work:** Validate the learning and undo flow in everyday apps, improve correction accuracy, and harden keyboard and focus edge cases. The current guard checks pass 14 of 18 cases.
+- **Remaining:** Add focused automated tests for profile save/load and undo; stress-test different keyboard layouts, punctuation, fast typing, shortcuts, and elevated windows; measure idle CPU and memory; consider optional sign-in startup and a simple distribution package.
+
+**End goal:** A dependable, lightweight Windows autocorrect utility that fixes common spelling and context mistakes across everyday apps, learns personal vocabulary locally, makes corrections easy to undo, and is always easy to pause or exit—with real-world tests showing it does not disrupt normal typing.
 
 ## Privacy and scope
 
-The daemon installs a global Windows keyboard hook, buffers ASCII words locally, and can replace them as they are typed. It makes no network requests; recent corrections are kept in memory for the current run, not written to a log. Pause it before entering sensitive text. The current implementation is English-focused and does not include the planned persistent learning profile or automatic startup setup.
+The daemon installs a global Windows keyboard hook, buffers ASCII words locally, and can replace them as they are typed. It makes no network requests and does not keep a raw keystroke log. Its local `data\user_profile.bin` stores learned words and context counts plus corrections rejected with Backspace; this can reveal personal vocabulary, so keep the file private. The profile is saved periodically and on exit and is excluded from Git. Pause autocorrect before entering sensitive text. The current implementation is English-focused; automatic startup setup is not included.
 
 The frequency dictionaries are based on [Wolf Garbe's SymSpell data](https://github.com/wolfgarbe/SymSpell); the corresponding upstream license is in `data/LICENSE-SymSpell.txt`. No license has been specified for the AutoCorrectDaemon source code.
