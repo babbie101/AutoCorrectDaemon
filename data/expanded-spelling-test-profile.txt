@@ -1,0 +1,209 @@
+# ==============================================================================
+# Expanded Personal Spelling & Typo Test Profile
+# Focus: Everyday spelling errors only (no technical terms)
+# Format: <intended_word>    <typo_1, typo_2, ...>
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Adjacent Transpositions (Two neighboring letters swapped)
+# Tests Damerau-Levenshtein transposition cost vs. standard Levenshtein
+# ------------------------------------------------------------------------------
+about           bauot, abotu, aobtu
+actually        actuall, actulaly, actally
+already         alreday, alraedy
+because         becuase, becuase
+before          befroe, beofre
+better          bettre, betetr
+could           cuold, colud
+didn't          didnt, din't
+different       diffrent, difefrent
+doesn't         doesnt, dosent
+doing           doign, odng
+enough          enouhg, eonugh
+explain         epxlain, explian, expalin
+familiar        fmailir, familar, fmailiar
+first           frist, fisrt
+from            form, rfom
+getting         getitng, geeting
+going           goign, gogin, ognig
+having          havign, ahving
+just            jsut, jhsut, jstu
+know            konw, nkwo
+like            liek, lkie
+making          makign, mkaing
+more            mroe, moer
+other           ohter, othre
+people          peopel, peolpe
+please          pleaes, pelase
+probably        probbaly, probalby
+project         proejct, preojct, porjcet
+really          raelty, relaly
+right           rihgt, rigth
+should          shoudl, hsoudl, shuold
+something       somerthig, soethign, soething, smoehting
+still           s till, sitll
+talk            tlak, tlak
+that            taht, thta
+the             teh, hte
+their           thier, tehir
+them            htem, tehm
+then            thne, tehn
+there           tehre, htere
+they            tehy, htey
+thing           thign, tihng
+think           thnik, tihnk
+this            tihs, htis
+though          thouhg, thoguh
+through         throuhg, throgurh
+time            tiem, tmie
+together        toegther, togther
+understand      understnad, inderstnad, udnerfstnad, udnestnad
+usually         sually, usally, usuallly
+want            wnat, watn
+what            waht, wah, whta
+when            wehn, whne
+where           wehre, whree
+which           whcih, wihch
+with            wiht, wtih
+without         wtihout, wihtout
+word            wrod, owrd
+working         owrking, wroking
+would           wuold, wuld, woudl
+wrong           worng, wrnog
+you             oyu, yuo
+your            yuor, yoru
+
+# ------------------------------------------------------------------------------
+# 2. Adjacent-Key Substitutions (Hitting a neighboring QWERTY key)
+# Tests QwertyDistance physical Euclidean weighting
+# ------------------------------------------------------------------------------
+and             nad, amd, ans
+are             aer, sra
+been            benn, bren
+both            btoh, boyh
+can             cnas, canm, vcn
+come            cmoe, cpme
+feel            frel, feek
+find            ffiond, fnd
+for             fro, fpr
+get             grt, gwt
+give            gove, gife
+good            gppd, gpod
+great           grrat, grwat
+have            ahve, hbve
+help            hrlp, hlep
+here            hrre, jere
+just            jyst, kyst
+keep            krrp, kepe
+know            lnpw, jnow
+last            lasy, lsat
+look            lppk, lpok
+make            mkae, nake
+mean            mran, maen
+much            mych, muvh
+need            nred, neee
+next            nret, nect
+only            onlu, pnly
+read            raed, rrad
+said            siad, sadi
+same            smae, sqme
+seem            srem, srme
+send            srnd, srmd
+show            shpw, sjow
+some            spme, sone
+sure            syre, sreu
+take            tske, tjke
+tell            trll, twll
+text            trxt, teyt
+them            thrm, tjem
+very            vrry, cery
+well            wrll, wlel
+were            wrre, wree
+will            woll, wull
+work            wprk, eork
+yeah            yaeh, yrah
+
+# ------------------------------------------------------------------------------
+# 3. Missing, Dropped, or Doubled Letters (Edit Distance 1-2)
+# Tests SymSpell delete-index recall
+# ------------------------------------------------------------------------------
+actually        actully, atualy
+again           agin, agan
+already         alredy, alrdy
+almost          almos, alomst
+always          alwys, alway
+another         anothr, anoter
+around          aroud, arund
+before          befor, bfore
+between         betwen, beteen
+chance          chanc, chnce
+change          chang, chnge
+correct         correc, corect, corerct
+couldn't        couldnt, coludnt
+dictionary      dicitonary, dictinary, dictonary
+different       difrent, diffent
+everything      evrything, everythin
+example         exmple, exampel
+feeling         feling, feelling
+frequency       fequence, frequencey, freqency
+guess           gues, guss
+happens         hapens, happns
+instead         insted, instad
+little          litle, littel
+longer          l;onger, lnger, loner
+matter          mater, mattr
+maybe           mayb, mybe
+memory          memry, memroy
+message         mesage, messge
+missing         mising, missng
+never           nevr, nver
+nothing         nothng, nothin
+number          numbr, nubmer
+possible        posible, possble
+pretty          prety, prtty
+probably        probly, proably
+problem         problm, problme
+punctuation     punctuaton, punctation
+quick           quik, quck
+quickly         quikly, quicky
+reason          reson, reasn
+remember        remembr, rember
+sentence        sentace, setnace, sentances, sentnece
+simple          simpl, smple
+since           sinc, snce
+spelling        speleing, speling, splling
+started         startd, statred
+structured      strucutred, structurd, strctured
+stuff           stuf, stff
+supposed        suposed, suppoed
+though          thogh, tho
+thought         thoght, thougt
+together        togther, tgether
+trying          tryng, tryin
+typing          typng, typin
+usually         usally, usualy
+wanted          wantd, wnted
+without         withot, wthout
+writing         writng, wrting
+
+# ------------------------------------------------------------------------------
+# 4. Real-Word Context Typos (Valid words that are wrong in context)
+# Tests 2-word sliding window (prev2, prev1, curr) + Stupid Backoff
+# ------------------------------------------------------------------------------
+from            form            # "coming form" -> "coming from"
+form            from            # "fill out the from" -> "fill out the form"
+their           there           # "in there house" -> "in their house"
+there           their           # "over their" -> "over there"
+then            than            # "better then" -> "better than"
+than            then            # "and than" -> "and then"
+know            now             # "I now that" -> "I know that"
+now             know            # "right know" -> "right now"
+to              too             # "me to" -> "me too"
+too             to              # "going too the" -> "going to the"
+you             your            # "if your going" -> "if you're going"
+your            you             # "in you room" -> "in your room"
+its             it's            # "its working" -> "it's working"
+here            hear            # "I can here you" -> "I can hear you"
+hear            here            # "come hear" -> "come here"
+were            where           # "were are you" -> "where are you"
+where           were            # "they where going" -> "they were going"
