@@ -28,6 +28,12 @@ Release build with MinGW-w64 GCC 16.1.0 on Windows; three runs on the same machi
 
 The benchmark numbers are local measurements, not performance guarantees. The four current guard misses include `thne`, `gogin`, `odng`, and `raelty`; the context-specific `coming form` case passes when supplied with context.
 
+## Roadmap
+
+- **Completed:** Project setup, C++20 build script, spelling engine and CLI, Windows tray shell, global keyboard hook, live autocorrection, pause/resume controls, and status display.
+- **In progress:** Improve correction accuracy and harden behavior for real-world typing.
+- **Planned:** Personal correction learning and undo handling, more edge-case testing and optimization, and optional launch at Windows sign-in.
+
 ## Privacy and scope
 
 The daemon installs a global Windows keyboard hook, buffers ASCII words locally, and can replace them as they are typed. It makes no network requests; recent corrections are kept in memory for the current run, not written to a log. Pause it before entering sensitive text. The current implementation is English-focused and does not include the planned persistent learning profile or automatic startup setup.
