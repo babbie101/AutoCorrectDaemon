@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "symspell.hpp"
+#include "user_profile.hpp"
 #include "vocab.hpp"
 
 struct ScoringParams {
@@ -22,6 +23,8 @@ struct ScoringParams {
     double anagram_bonus = 1.0;          // Light boost for exact-letter-order typos
     double backoff_alpha = 0.4;
     uint64_t min_suggestion_freq = 200000ULL; // Skip obscure bottom-tier words when fixing unknown tokens
+    double user_trigram_boost = 1.5;     // Personal trigram bonus per log(1 + count)
+    double user_bigram_boost = 0.9;      // Personal bigram bonus per log(1 + count)
 };
 
 class ContextScorer {
@@ -34,6 +37,8 @@ public:
 
     void set_scoring_params(const ScoringParams& params) { params_ = params; }
     const ScoringParams& scoring_params() const { return params_; }
+
+    void set_user_profile(const UserProfile* profile) { profile_ = profile; }
 
     // Load space-separated "word1 word2 frequency" file
     bool load_bigrams(const std::string& filepath) {
@@ -150,7 +155,6 @@ public:
             auto bi_it = bigrams_.find(pack_bigram(prev1, curr));
             auto tot_it = prev_bigram_total_.find(prev1);
             if (bi_it != bigrams_.end() && tot_it != prev_bigram_total_.end()) {
-                // Clamp denominator against prev1's unigram freq to prevent sparse-bigram spikes
                 uint64_t denom = std::max(tot_it->second, effective_freq(prev1));
                 if (denom > 0) {
                     double p = static_cast<double>(bi_it->second) /
@@ -180,9 +184,17 @@ public:
             return raw_word;
         }
 
+        // 1b. If the user has already learned this word via Undo / repeated use, leave it alone
+        if (profile_ && profile_->get_unigram_count(lower) >= 2) {
+            return raw_word;
+        }
+
         // 2. O(1) fix for unambiguous apostrophe-less contractions
         std::string contraction = match_contraction(lower);
         if (!contraction.empty()) {
+            if (profile_ && profile_->is_suppressed(lower, contraction)) {
+                return raw_word;
+            }
             return match_case(raw_word, contraction);
         }
 
@@ -222,8 +234,8 @@ public:
         }
 
         uint32_t p1 = prev1.empty() ? 0 : vocab_.get_id(to_lower(prev1));
-        uint32_t p2 = prev2.empty() ? 0 : vocab_.get_id(to_lower(prev2));
-        (void)p2; // Reserved for personal trigram lookup in Part 3B
+        const std::string p1_lower = to_lower(prev1);
+        const std::string p2_lower = to_lower(prev2);
 
         const double edit_penalty = is_real_word
                                         ? params_.real_word_edit_penalty
@@ -237,6 +249,12 @@ public:
             const std::string& cand_word = vocab_.get_word(c.word_id);
             const uint64_t cand_freq = effective_freq(c.word_id);
             if (cand_word.empty() || cand_freq == 0) continue;
+
+            // Skip any correction the user previously undid with Backspace
+            if (profile_ && c.word_id != self_id &&
+                profile_->is_suppressed(lower, cand_word)) {
+                continue;
+            }
 
             // Never rewrite a word into repeated-letter junk ("eee", "aaa", "www", "xxx")
             if (c.word_id != self_id && is_repeated_letter_word(cand_word)) {
@@ -252,7 +270,7 @@ public:
             const bool is_anagram = (!is_real_word && is_same_letters(lower, cand_word));
 
             // On short unknown words (len 4-5), don't rewrite 40-50% of the word
-            // unless all the exact same letters are there (keeps jstu -> just, blocks eeee -> were / qwer -> ever)
+            // unless all the exact same letters are there
             if (!is_real_word && c.word_id != self_id && lower.size() <= 5 &&
                 c.edit_distance >= 2 && !is_anagram) {
                 continue;
@@ -263,6 +281,22 @@ public:
 
             if (is_anagram && params_.anagram_bonus > 0.0) {
                 score += params_.anagram_bonus;
+            }
+
+            // Personal trigram & bigram boosts from user_profile.bin
+            if (profile_) {
+                if (!p2_lower.empty() && !p1_lower.empty()) {
+                    uint32_t tri = profile_->get_trigram_count(p2_lower, p1_lower, cand_word);
+                    if (tri > 0) {
+                        score += params_.user_trigram_boost * std::log1p(static_cast<double>(tri));
+                    }
+                }
+                if (p1 != 0) {
+                    uint32_t bi = profile_->get_bigram_count(pack_bigram(p1, c.word_id));
+                    if (bi > 0) {
+                        score += params_.user_bigram_boost * std::log1p(static_cast<double>(bi));
+                    }
+                }
             }
 
             if (score > best_score) {
@@ -318,6 +352,7 @@ public:
 
 private:
     const Vocab& vocab_;
+    const UserProfile* profile_ = nullptr;
     ScoringParams params_{};
     std::unordered_map<uint64_t, uint64_t> bigrams_;
     std::unordered_map<uint32_t, uint64_t> prev_bigram_total_;
@@ -343,7 +378,6 @@ private:
         return s.substr(start, end - start);
     }
 
-    // Override the 67 flat 300,000 entries appended after line 82,765 without modifying disk
     void init_freq_overrides() {
         const std::pair<const char*, uint64_t> overrides[] = {
             {"don't", 500000000ULL},      {"i'm", 500000000ULL},
@@ -379,7 +413,7 @@ private:
             {"how'll", 8000000ULL},       {"mustn't", 8000000ULL},
             {"how're", 6000000ULL},       {"needn't", 6000000ULL},
             {"who're", 5000000ULL},       {"why're", 5000000ULL},
-            {"you'v", 0ULL}               // Broken typo entry in base file: never suggest
+            {"you'v", 0ULL}
         };
 
         for (const auto& [word, freq] : overrides) {
@@ -390,7 +424,6 @@ private:
         }
     }
 
-    // Unambiguous everyday contractions only (skips real words like its/ill/id/were/well/wont)
     void init_contraction_map() {
         contraction_map_ = {
             {"didnt", "didn't"},       {"doesnt", "doesn't"},
@@ -413,7 +446,6 @@ private:
         };
     }
 
-    // Built-in slang/shorthand defaults; add personal words in data/ignore.txt
     void init_default_ignore_list() {
         ignored_ = {
             "ok", "okay", "ur", "rn", "fr", "idk", "tbh", "btw", "ngl",
@@ -426,3 +458,4 @@ private:
         };
     }
 };
+

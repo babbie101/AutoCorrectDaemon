@@ -19,6 +19,7 @@
 
 #include "context_scorer.hpp"
 #include "symspell.hpp"
+#include "user_profile.hpp"
 #include "vocab.hpp"
 
 namespace fs = std::filesystem;
@@ -28,10 +29,12 @@ namespace {
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT TRAY_ICON_ID = 1;
 constexpr int HOTKEY_PAUSE_ID = 1;
+constexpr UINT_PTR TIMER_SAVE_PROFILE_ID = 1;
+constexpr UINT SAVE_INTERVAL_MS = 15000; // Flush dirty profile off hook thread every 15s
+
 constexpr wchar_t MUTEX_NAME[] = L"Local\\AutoCorrectDaemon_SingleInstance_Mutex";
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"AutoCorrectDaemonHiddenWindow";
 
-// Magic marker tagged onto our own SendInput events so the hook ignores them
 constexpr ULONG_PTR INJECTED_MAGIC = 0xACDC0001u;
 constexpr size_t MAX_WORD_LEN = 48;
 constexpr size_t MAX_HISTORY = 10;
@@ -44,12 +47,32 @@ enum MenuId : UINT {
     IDM_EXIT = 1005
 };
 
-// Heap-allocated so vocab's address stays stable for spell and scorer references
+struct LastCorrection {
+    bool active = false;
+    std::string raw;
+    std::string fixed;
+    std::string prev1;
+    std::string prev2;
+    size_t trailing_apos = 0;
+    WORD delim_vk = 0;
+    wchar_t delim_char = 0;
+    bool end_sentence = false;
+};
+
+struct PendingCommit {
+    bool active = false;
+    std::string prev2;
+    std::string prev1;
+    std::string word;
+};
+
 struct Engine {
     Vocab vocab;
     SymSpell spell;
+    UserProfile profile;
     ContextScorer scorer{vocab};
     bool ignore_file_loaded = false;
+    bool profile_file_loaded = false;
     long long load_ms = 0;
 };
 
@@ -69,15 +92,17 @@ struct AppState {
     bool owns_icon_paused = false;
     NOTIFYICONDATAW nid{};
 
-    // Live rolling word, 2-word context window & focus tracker
     std::string word_buf;
     std::string prev1;
     std::string prev2;
     bool skip_word = false;
     HWND last_fg_hwnd = nullptr;
 
-    // Session stats (shown in Status / Stats...)
+    LastCorrection last_correction;
+    PendingCommit pending_commit;
+
     uint64_t corrections_count = 0;
+    uint64_t undos_count = 0;
     std::deque<std::wstring> recent_history;
 };
 
@@ -94,6 +119,31 @@ void record_history(const std::wstring& entry) {
     }
 }
 
+void flush_pending_commit() {
+    if (!g_state.pending_commit.active || !g_state.engine) return;
+    const auto& pc = g_state.pending_commit;
+    if (!pc.word.empty()) {
+        g_state.engine->profile.learn_unigram(pc.word, 1);
+        if (!pc.prev1.empty()) {
+            uint32_t id1 = g_state.engine->vocab.get_id(ContextScorer::to_lower(pc.prev1));
+            uint32_t id2 = g_state.engine->vocab.get_id(ContextScorer::to_lower(pc.word));
+            if (id1 != 0 && id2 != 0) {
+                g_state.engine->profile.learn_bigram(ContextScorer::pack_bigram(id1, id2), 1);
+            }
+            if (!pc.prev2.empty()) {
+                g_state.engine->profile.learn_trigram(pc.prev2, pc.prev1, pc.word, 1);
+            }
+        }
+    }
+    g_state.pending_commit.active = false;
+}
+
+void save_profile_if_dirty() {
+    if (!g_state.engine || g_state.data_dir.empty()) return;
+    if (!g_state.engine->profile.is_dirty()) return;
+    g_state.engine->profile.save((g_state.data_dir / "user_profile.bin").string());
+}
+
 void reset_word_only() {
     g_state.word_buf.clear();
     g_state.skip_word = false;
@@ -104,6 +154,8 @@ void reset_all_context() {
     g_state.prev1.clear();
     g_state.prev2.clear();
     g_state.skip_word = false;
+    g_state.last_correction.active = false;
+    g_state.pending_commit.active = false;
 }
 
 void advance_context(const std::string& word, bool end_sentence) {
@@ -150,7 +202,6 @@ bool is_safe_ascii_word(const std::string& s) {
         const bool is_alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
         if (!is_alpha && c != '\'') return false;
     }
-    // Belt-and-suspenders guard against repeated-letter replacements ("eee", "aaa", "www")
     if (ContextScorer::is_repeated_letter_word(s)) return false;
     return true;
 }
@@ -183,7 +234,6 @@ void push_unicode_tap(std::vector<INPUT>& inputs, wchar_t ch) {
     inputs.push_back(up);
 }
 
-// Emit real virtual-key presses for ASCII letters/' to avoid KEYEVENTF_UNICODE quirks
 void push_smart_char(std::vector<INPUT>& inputs, wchar_t ch, HKL hkl) {
     const SHORT vk_info = VkKeyScanExW(ch, hkl);
     if (vk_info == -1) {
@@ -193,7 +243,6 @@ void push_smart_char(std::vector<INPUT>& inputs, wchar_t ch, HKL hkl) {
 
     const WORD vk = static_cast<WORD>(LOBYTE(vk_info));
     const BYTE shift_state = HIBYTE(vk_info);
-    // Fall back to Unicode if the active layout requires Ctrl or AltGr
     if ((shift_state & 6) != 0) {
         push_unicode_tap(inputs, ch);
         return;
@@ -222,15 +271,65 @@ void push_smart_char(std::vector<INPUT>& inputs, wchar_t ch, HKL hkl) {
         push_vk_tap_hkl(inputs, vk, hkl);
         inputs.push_back(shift_up);
     } else if (!need_shift && user_shift) {
-        // Avoid fighting a physically held Shift key
         push_unicode_tap(inputs, ch);
     } else {
         push_vk_tap_hkl(inputs, vk, hkl);
     }
 }
 
-// Returns true if SendInput replaced the word AND emitted the delimiter
+bool perform_undo() {
+    LastCorrection lc = g_state.last_correction;
+    g_state.last_correction.active = false;
+    g_state.pending_commit.active = false;
+
+    HWND fg = GetForegroundWindow();
+    HKL hkl = fg ? GetKeyboardLayout(GetWindowThreadProcessId(fg, nullptr))
+                 : GetKeyboardLayout(0);
+
+    const size_t backspaces = lc.fixed.size() + lc.trailing_apos + 1;
+    std::vector<INPUT> inputs;
+    inputs.reserve((backspaces + lc.raw.size() + lc.trailing_apos + 1) * 4);
+
+    for (size_t i = 0; i < backspaces; ++i) {
+        push_vk_tap_hkl(inputs, VK_BACK, hkl);
+    }
+    for (char c : lc.raw) {
+        push_smart_char(inputs, static_cast<wchar_t>(static_cast<unsigned char>(c)), hkl);
+    }
+    for (size_t i = 0; i < lc.trailing_apos; ++i) {
+        push_smart_char(inputs, L'\'', hkl);
+    }
+    if (lc.delim_vk != 0) {
+        push_vk_tap_hkl(inputs, lc.delim_vk, hkl);
+    } else if (lc.delim_char != 0) {
+        push_unicode_tap(inputs, lc.delim_char);
+    }
+
+    const UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
+                                sizeof(INPUT));
+    if (sent == 0) {
+        return false;
+    }
+
+    // Record persistent suppression and boost the original word in memory
+    g_state.engine->profile.add_suppression(lc.raw, lc.fixed);
+    g_state.engine->profile.learn_unigram(lc.raw, 2);
+
+    // Restore context to the original word
+    g_state.prev2 = lc.prev2;
+    g_state.prev1 = lc.end_sentence ? "" : lc.raw;
+    if (lc.end_sentence) g_state.prev2.clear();
+
+    ++g_state.undos_count;
+    record_history(L"UNDO: \"" + ascii_to_wide(lc.fixed) + L"\" -> \"" +
+                   ascii_to_wide(lc.raw) + L"\" (suppressed)");
+    return true;
+}
+
 bool handle_delimiter_and_maybe_replace(WORD delim_vk, wchar_t delim_char) {
+    g_state.last_correction.active = false;
+    flush_pending_commit();
+
     std::string raw = g_state.word_buf;
     const bool skip = g_state.skip_word;
     reset_word_only();
@@ -244,7 +343,6 @@ bool handle_delimiter_and_maybe_replace(WORD delim_vk, wchar_t delim_char) {
         return false;
     }
 
-    // Separate any trailing apostrophes so "teh'" replaces "teh" while keeping "'"
     size_t trailing_apos = 0;
     while (!raw.empty() && raw.back() == '\'') {
         raw.pop_back();
@@ -259,17 +357,21 @@ bool handle_delimiter_and_maybe_replace(WORD delim_vk, wchar_t delim_char) {
         return false;
     }
 
-    // Don't autocorrect single-letter tokens (keeps variables like x, y, i, u untouched)
     if (raw.size() < 2) {
+        g_state.pending_commit = PendingCommit{true, g_state.prev2, g_state.prev1, raw};
         advance_context(raw, end_sentence);
         return false;
     }
 
+    const std::string saved_prev1 = g_state.prev1;
+    const std::string saved_prev2 = g_state.prev2;
+
     const std::string best =
-        g_state.engine->scorer.choose_best(raw, g_state.prev1, g_state.prev2,
+        g_state.engine->scorer.choose_best(raw, saved_prev1, saved_prev2,
                                            g_state.engine->spell);
 
     if (best == raw || !is_safe_ascii_word(best)) {
+        g_state.pending_commit = PendingCommit{true, saved_prev2, saved_prev1, raw};
         advance_context(raw, end_sentence);
         return false;
     }
@@ -278,7 +380,6 @@ bool handle_delimiter_and_maybe_replace(WORD delim_vk, wchar_t delim_char) {
     HKL hkl = fg ? GetKeyboardLayout(GetWindowThreadProcessId(fg, nullptr))
                  : GetKeyboardLayout(0);
 
-    // Build one atomic SendInput batch: backspaces + real VK replacement + trailing ' + delimiter
     const size_t backspaces = raw.size() + trailing_apos;
     std::vector<INPUT> inputs;
     inputs.reserve((backspaces + best.size() + trailing_apos + 1) * 4);
@@ -301,12 +402,18 @@ bool handle_delimiter_and_maybe_replace(WORD delim_vk, wchar_t delim_char) {
     const UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
                                 sizeof(INPUT));
     if (sent == 0) {
-        // Likely blocked by UIPI (elevated window): keep raw context and pass delimiter through
         advance_context(raw, end_sentence);
         record_history(L"BLOCKED (0/" + std::to_wstring(inputs.size()) + L"): \"" +
                        ascii_to_wide(raw) + L"\" -> \"" + ascii_to_wide(best) + L"\"");
         return false;
     }
+
+    // Arm Backspace Undo and defer learning until the next word passes cleanly
+    g_state.last_correction = LastCorrection{
+        true, raw, best, saved_prev1, saved_prev2,
+        trailing_apos, delim_vk, delim_char, end_sentence
+    };
+    g_state.pending_commit = PendingCommit{true, saved_prev2, saved_prev1, best};
 
     advance_context(best, end_sentence);
     ++g_state.corrections_count;
@@ -328,7 +435,6 @@ LRESULT CALLBACK keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
 
     const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
 
-    // Ignore our own injected SendInput events (and other synthetic injectors)
     if ((kb->flags & LLKHF_INJECTED) != 0 || kb->dwExtraInfo == INJECTED_MAGIC) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
@@ -337,7 +443,6 @@ LRESULT CALLBACK keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
-    // Reset buffered letters if window focus changed without a mouse click (e.g. Alt+Tab)
     HWND fg = GetForegroundWindow();
     if (fg != g_state.last_fg_hwnd) {
         g_state.last_fg_hwnd = fg;
@@ -349,7 +454,6 @@ LRESULT CALLBACK keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
-    // Never interfere with Ctrl, Alt, or Win shortcuts (including Ctrl+Alt+P)
     const bool shortcut_mod =
         (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
         (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
@@ -361,6 +465,14 @@ LRESULT CALLBACK keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
     }
 
     if (vk == VK_BACK) {
+        // Immediate Backspace after a replacement triggers Undo + suppression
+        if (g_state.last_correction.active && g_state.word_buf.empty()) {
+            if (perform_undo()) {
+                return 1;
+            }
+            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        }
+        g_state.last_correction.active = false;
         if (!g_state.skip_word && !g_state.word_buf.empty()) {
             g_state.word_buf.pop_back();
         } else {
@@ -369,12 +481,14 @@ LRESULT CALLBACK keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
+    // Any other physical key disarms Undo for the previous correction
+    g_state.last_correction.active = false;
+
     if (is_navigation_boundary(vk)) {
         reset_all_context();
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
-    // Emit Space, Enter, and Tab as real virtual-key taps (with scan codes)
     if (vk == VK_RETURN || vk == VK_TAB || vk == VK_SPACE) {
         if (handle_delimiter_and_maybe_replace(static_cast<WORD>(vk),
                                                vk == VK_SPACE ? L' ' : 0)) {
@@ -383,7 +497,6 @@ LRESULT CALLBACK keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
-    // Translate virtual key using real hardware Shift/Caps state and active window layout
     std::array<BYTE, 256> kb_state{};
     GetKeyboardState(kb_state.data());
     if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) kb_state[VK_SHIFT] = 0x80;
@@ -395,7 +508,6 @@ LRESULT CALLBACK keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
                  : GetKeyboardLayout(0);
 
     std::array<wchar_t, 4> out_buf{};
-    // wFlags = 0x4 (Win10 v1607+) avoids mutating dead-key/keyboard state
     const int chars = ToUnicodeEx(vk, kb->scanCode, kb_state.data(),
                                   out_buf.data(), static_cast<int>(out_buf.size()),
                                   0x4, hkl);
@@ -519,6 +631,9 @@ std::unique_ptr<Engine> load_engine(const fs::path& data_dir, std::wstring& err_
 
     next->ignore_file_loaded =
         next->scorer.load_ignore_list((data_dir / "ignore.txt").string());
+    next->profile_file_loaded =
+        next->profile.load((data_dir / "user_profile.bin").string());
+    next->scorer.set_user_profile(&next->profile);
 
     const auto t1 = std::chrono::steady_clock::now();
     next->load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
@@ -610,6 +725,9 @@ void cleanup_shell(HWND hwnd) {
     if (g_state.cleaned_up) return;
     g_state.cleaned_up = true;
 
+    KillTimer(hwnd, TIMER_SAVE_PROFILE_ID);
+    save_profile_if_dirty();
+
     if (g_state.keyboard_hook) {
         UnhookWindowsHookEx(g_state.keyboard_hook);
         g_state.keyboard_hook = nullptr;
@@ -645,12 +763,13 @@ void toggle_pause() {
 void show_status_dialog(HWND hwnd) {
     std::wostringstream oss;
     oss << L"State: " << (g_state.paused ? L"Paused" : L"Active") << L"\n"
-        << L"Mode: Milestone 3A (Real VK injection + repeat-letter & focus guards)\n"
+        << L"Mode: Milestone 3B (Live hook + Undo & Adaptive Profile)\n"
         << L"Hotkey (Ctrl+Alt+P): "
         << (g_state.hotkey_registered ? L"Registered" : L"Unavailable (already in use)")
         << L"\n"
-        << L"Corrections this session: " << g_state.corrections_count << L"\n\n"
-        << L"Recent corrections (newest first):\n";
+        << L"Corrections this session: " << g_state.corrections_count << L"\n"
+        << L"Undos this session: " << g_state.undos_count << L"\n\n"
+        << L"Recent activity (newest first):\n";
 
     if (g_state.recent_history.empty()) {
         oss << L"  (none yet)\n";
@@ -662,7 +781,11 @@ void show_status_dialog(HWND hwnd) {
 
     oss << L"\n";
     if (g_state.engine) {
-        oss << L"Total corpus count: " << g_state.engine->vocab.total_freq() << L"\n"
+        oss << L"User profile (user_profile.bin):\n"
+            << L"  Learned words: " << g_state.engine->profile.unigram_count()
+            << L" | Bigrams: " << g_state.engine->profile.bigram_count()
+            << L" | Trigrams: " << g_state.engine->profile.trigram_count() << L"\n"
+            << L"  Active suppressions: " << g_state.engine->profile.suppression_count() << L"\n"
             << L"Custom ignore.txt: "
             << (g_state.engine->ignore_file_loaded ? L"Loaded" : L"Not found (built-in defaults active)")
             << L"\n"
@@ -678,6 +801,7 @@ void show_status_dialog(HWND hwnd) {
 }
 
 void reload_dictionaries(HWND hwnd) {
+    save_profile_if_dirty();
     if (g_state.data_dir.empty()) {
         g_state.data_dir = find_data_dir();
     }
@@ -699,6 +823,9 @@ void reload_dictionaries(HWND hwnd) {
     oss << L"Reloaded dictionary (total count: "
         << g_state.engine->vocab.total_freq()
         << L") in " << g_state.engine->load_ms << L" ms.\n"
+        << L"Profile loaded: "
+        << (g_state.engine->profile_file_loaded ? L"Yes" : L"No (new profile will be created)")
+        << L"\n"
         << L"Custom ignore.txt: "
         << (g_state.engine->ignore_file_loaded ? L"Loaded" : L"Not found (built-in defaults active)");
     MessageBoxW(hwnd, oss.str().c_str(), L"AutoCorrectDaemon - Reloaded",
@@ -773,6 +900,13 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
         case WM_HOTKEY:
             if (wParam == HOTKEY_PAUSE_ID) {
                 toggle_pause();
+                return 0;
+            }
+            break;
+
+        case WM_TIMER:
+            if (wParam == TIMER_SAVE_PROFILE_ID) {
+                save_profile_if_dirty();
                 return 0;
             }
             break;
@@ -880,6 +1014,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
                     L"You can still pause/resume from the system tray menu.",
                     L"AutoCorrectDaemon - Hotkey Warning", MB_OK | MB_ICONWARNING);
     }
+
+    SetTimer(hwnd, TIMER_SAVE_PROFILE_ID, SAVE_INTERVAL_MS, nullptr);
 
     g_state.keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, hInstance, 0);
     if (!g_state.keyboard_hook) {
